@@ -19,6 +19,24 @@ UPSTREAM = os.getenv("UPSTREAM", "http://127.0.0.1:8082")
 PORT = int(os.getenv("PROXY_PORT", "8080"))
 HOST = os.getenv("PROXY_HOST", "0.0.0.0")
 
+# Diagnostic: when DEBUG_DUMP=1, write every /v1/chat/completions request body
+# and every upstream response chunk to a rolling file so we can audit whether
+# tools:[...] schemas are being passed and whether Qwen emits tool_calls back.
+DEBUG_DUMP = os.getenv("DEBUG_DUMP", "0") == "1"
+DEBUG_DUMP_PATH = os.getenv("DEBUG_DUMP_PATH", "/var/log/workbench/thinking-proxy.dump.jsonl")
+
+
+def _dump(event: str, payload):
+    if not DEBUG_DUMP:
+        return
+    try:
+        import time as _t
+        rec = {"ts": _t.time(), "event": event, "payload": payload}
+        with open(DEBUG_DUMP_PATH, "a") as fh:
+            fh.write(json.dumps(rec, default=str) + "\n")
+    except Exception:
+        pass
+
 
 app = FastAPI(title="thinking-proxy")
 client = httpx.AsyncClient(base_url=UPSTREAM, timeout=httpx.Timeout(None, connect=10.0))
@@ -108,6 +126,30 @@ async def _stream(body: dict):
                     has_finish = True
                 r_chunk = delta.get("reasoning_content")
                 c_chunk = delta.get("content")
+                tool_calls_chunk = delta.get("tool_calls")
+
+                # Tool-call deltas MUST pass through untouched. Drain any
+                # buffered reasoning/content first so the UI sees the think
+                # block end cleanly before the tool call, then emit this
+                # frame as-is with tool_calls preserved.
+                if tool_calls_chunk:
+                    drain = ""
+                    if buf:
+                        drain += buf
+                        buf = ""
+                    if in_think:
+                        drain += _THINK_SUFFIX
+                        in_think = False
+                    if content_buf:
+                        drain += content_buf
+                        content_buf = ""
+                    if drain:
+                        flush = {"choices": [{"index": 0, "delta": {"content": drain}, "finish_reason": None}]}
+                        yield f"data: {json.dumps(flush)}\n\n"
+                    # Strip reasoning_content from this frame but keep tool_calls
+                    delta.pop("reasoning_content", None)
+                    emit_this_chunk = True
+                    continue
 
                 if r_chunk:
                     # Thinking tokens → accumulate with prefix on first one
@@ -167,6 +209,37 @@ async def _stream(body: dict):
                     yield f"data: {json.dumps(flush)}\n\n"
 
             yield f"data: {json.dumps(chunk)}\n\n"
+
+
+async def _stream_with_dump(body: dict):
+    """Wraps _stream() so we can record whether upstream ever emits tool_calls
+    in a delta. Only captures structure, not full token text."""
+    saw_tool_calls = False
+    saw_content = False
+    saw_reasoning = False
+    async for frame in _stream(body):
+        if DEBUG_DUMP and frame.startswith("data:"):
+            payload = frame[5:].strip()
+            if payload and payload != "[DONE]":
+                try:
+                    obj = json.loads(payload)
+                    for ch in obj.get("choices", []):
+                        d = ch.get("delta") or {}
+                        if d.get("tool_calls"):
+                            saw_tool_calls = True
+                            _dump("stream_tool_call_delta", d.get("tool_calls"))
+                        if d.get("content"):
+                            saw_content = True
+                        if d.get("reasoning_content"):
+                            saw_reasoning = True
+                except Exception:
+                    pass
+        yield frame
+    _dump("stream_summary", {
+        "saw_tool_calls": saw_tool_calls,
+        "saw_content": saw_content,
+        "saw_reasoning": saw_reasoning,
+    })
 
 
 def _is_webui_meta_task(body: dict) -> bool:
@@ -235,8 +308,20 @@ async def chat_completions(req: Request):
         if body.get("stream"):
             return StreamingResponse(_canned_meta_response(body, True), media_type="text/event-stream")
         return JSONResponse(_canned_meta_response(body, False))
+    # Diagnostic dump: show tool schema presence, message count, tool_choice
+    _dump("request", {
+        "has_tools": bool(body.get("tools")),
+        "tool_count": len(body.get("tools") or []),
+        "tool_names": [(t.get("function") or {}).get("name") for t in (body.get("tools") or [])],
+        "tool_choice": body.get("tool_choice"),
+        "model": body.get("model"),
+        "stream": body.get("stream"),
+        "message_count": len(body.get("messages") or []),
+        "last_user_preview": (next((m.get("content") for m in reversed(body.get("messages") or []) if m.get("role") == "user"), "") or "")[:500] if isinstance(next((m.get("content") for m in reversed(body.get("messages") or []) if m.get("role") == "user"), ""), str) else "<non-str>",
+        "full_body": body,
+    })
     if body.get("stream"):
-        return StreamingResponse(_stream(body), media_type="text/event-stream")
+        return StreamingResponse(_stream_with_dump(body), media_type="text/event-stream")
     r = await client.post("/v1/chat/completions", json=body)
     if r.headers.get("content-type", "").startswith("application/json"):
         return JSONResponse(_merge_non_stream(r.json()), status_code=r.status_code)
