@@ -1,0 +1,36 @@
+# Large / runtime / secret — never track
+models/
+logs/
+openclaw-state/
+secrets/
+.env
+
+# Workspace is mostly runtime data. Exclude everything, allow only the docs.
+workspace/*
+!workspace/AGENTS.md
+!workspace/MEMORY.md
+!workspace/SCHEMA.cypher
+!workspace/claude-mini/
+workspace/claude-mini/memory.md
+workspace/claude-mini/.openclaw/
+workspace/*/sessions/
+workspace/*.sqlite
+workspace/*.db
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+.pytest_cache/
+
+# Node
+node_modules/
+package-lock.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+*.bak
+*.bak.*

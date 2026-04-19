@@ -1,0 +1,16 @@
+# Claw Code config — points at local llama.cpp OpenAI-compatible endpoint.
+# Envs OPENAI_BASE_URL and OPENAI_API_KEY are also set by the container;
+# this file exists so `claw doctor` finds an explicit config.
+
+[provider.openai]
+base_url = "http://127.0.0.1:8080/v1"
+api_key  = "sk-local-workbench"
+model    = "qwen3.6-35b-a3b"
+
+[defaults]
+provider = "openai"
+model    = "qwen3.6-35b-a3b"
+
+[mcp.openclaw]
+# OpenClaw exposed as an MCP tool server so claw can call its skills.
+url = "http://127.0.0.1:18789"

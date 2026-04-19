@@ -1,0 +1,70 @@
+services:
+  workbench:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        USER_UID: "1000"
+        USER_GID: "1000"
+    image: workbench:latest
+    container_name: workbench
+    hostname: workbench
+    restart: unless-stopped
+
+    # GPU + nvidia runtime
+    runtime: nvidia
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      # Secrets sourced from .env file (gitignored). See .env.example for template.
+      NEO4J_PASSWORD: "${NEO4J_PASSWORD:?set in .env}"
+      OPENCLAW_GATEWAY_TOKEN: "${OPENCLAW_GATEWAY_TOKEN:-workbench-lan}"
+
+    # LAN-exposed ports (bridged, not host-net).
+    # Host-side ports picked to avoid clashes with existing containers on this
+    # box (freqtrade holds 8080, host openclaw-gateway holds 18789).
+    # Container-internal ports unchanged so inter-service URLs stay stable.
+    ports:
+      - "7681:7681"    # ttyd — browser terminal (primary entrypoint)
+      - "8088:8080"    # llama.cpp OpenAI API  (host 8088 → container 8080)
+      - "8089:8081"    # llama-embed           (host 8089 → container 8081)
+      - "8765:8765"    # mem-mcp               (direct)
+      - "8766:8766"    # oma-mcp               (direct)
+      - "8767:8767"    # ssh-mcp               (direct)
+      - "18799:18789"  # openclaw gateway      (host 18799 → container 18789)
+
+    # Reach Neo4j (on host network) from inside the workbench bridge network
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    # Bind-mounts for model cache + your code + openclaw pairings/sessions + ssh-mcp secrets
+    volumes:
+      - ./models:/models
+      - ./workspace:/workspace
+      - ./logs:/var/log/workbench
+      - ./openclaw-state:/home/workbench/.openclaw
+      - ./secrets:/secrets:ro          # ssh-mcp reads dedicated ed25519 key here (read-only)
+
+    # Let the model mmap large files + use RAM as spillover if CPU layers grow
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    shm_size: "8gb"
+
+    # Soft cap on memory (leave host some room); comment out to let it use all 60GB
+    mem_limit: 56g
+    memswap_limit: 72g   # allow 16GB swap spillover
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 20
+      start_period: 120s

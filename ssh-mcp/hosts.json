@@ -1,0 +1,11 @@
+{
+  "laptop": {
+    "hostname": "192.168.1.36",
+    "user": "mars",
+    "port": 22,
+    "default_workdir": "/home/mars/code",
+    "sudo_available": true,
+    "os": "Ubuntu",
+    "notes": "User's Ubuntu laptop on the LAN. Primary target for 'write code to my laptop' requests. Typically new projects go under /home/mars/code/<project-name>/. Agent MUST confirm exact directory with user before first write to a new project."
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "workbench-oma-mcp",
+  "version": "1.0.0",
+  "description": "MCP sidecar exposing open-multi-agent (OMA) to OpenClaw for goal-driven task DAG execution against the local Qwen3.6.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@jackchen_me/open-multi-agent": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "express": "^4.19.2",
+    "zod": "^3.23.8"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
