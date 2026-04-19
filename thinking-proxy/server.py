@@ -70,19 +70,135 @@ def _merge_non_stream(data: dict) -> dict:
     return data
 
 
+def _pretty_args(args: str) -> str:
+    try:
+        parsed = json.loads(args) if args else {}
+        if isinstance(parsed, dict):
+            return ", ".join(f"{k}={json.dumps(v)}" for k, v in parsed.items())
+    except Exception:
+        pass
+    return args
+
+
+def _format_tool_result_prelude(body: dict) -> str:
+    """If this request carries one or more tool_result messages at the tail,
+    emit BOTH the original call (name + args) AND the result — paired, so
+    the user sees a single contiguous block per tool execution. Emitting
+    this at the start of call N+1 avoids the cross-call whitespace trimming
+    that smushed a split-across-calls layout."""
+    msgs = body.get("messages") or []
+    if not msgs:
+        return ""
+    tool_results: list[tuple[str, str]] = []
+    for m in reversed(msgs):
+        if m.get("role") != "tool":
+            break
+        tc_id = m.get("tool_call_id") or ""
+        content = m.get("content")
+        if isinstance(content, list):
+            content = " ".join(str(p.get("text", p)) if isinstance(p, dict) else str(p) for p in content)
+        tool_results.append((tc_id, str(content or "")))
+    if not tool_results:
+        return ""
+    tool_calls_meta: dict[str, tuple[str, str]] = {}
+    for m in reversed(msgs):
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            for tc in m["tool_calls"]:
+                tid = tc.get("id") or ""
+                fn = tc.get("function") or {}
+                tool_calls_meta[tid] = (fn.get("name") or "?", fn.get("arguments") or "")
+            break
+    tool_results.reverse()
+    out = ""
+    for tc_id, content in tool_results:
+        name, args_json = tool_calls_meta.get(tc_id, ("tool", ""))
+        pretty_args = _pretty_args(args_json)
+        rendered = content
+        exit_note = ""
+        try:
+            obj = json.loads(content)
+            if isinstance(obj, dict) and ("stdout" in obj or "stderr" in obj):
+                stdout = (obj.get("stdout") or "").rstrip("\n")
+                stderr = (obj.get("stderr") or "").rstrip("\n")
+                rc = obj.get("exit_code")
+                ok = obj.get("ok", rc in (0, None))
+                if stdout:
+                    rendered = stdout
+                elif stderr:
+                    rendered = stderr
+                else:
+                    rendered = "(no output)"
+                if not ok or (rc not in (None, 0)):
+                    exit_note = f"  _exit={rc}_"
+                    if stdout and stderr:
+                        rendered = stdout + "\n--- stderr ---\n" + stderr
+        except Exception:
+            pass
+        if len(rendered) > 1500:
+            rendered = rendered[:1500] + f"\n...(+{len(rendered)-1500} more chars)"
+        # Paired call+result block, visually distinct from the thinking stream.
+        out += (
+            f"\n\n---\n\n"
+            f"**→ {name}** `{pretty_args}`\n\n"
+            f"**↩ result**{exit_note}\n\n"
+            f"```\n{rendered}\n```\n\n"
+            f"---\n\n"
+        )
+    return out
+
+
+def _format_tool_call_announcement(tool_calls: list[dict]) -> str:
+    """Format accumulated tool_calls (name + arguments) as visible markdown
+    so the user sees every command the agent runs, not just the final answer."""
+    out = ""
+    for tc in tool_calls:
+        fn = tc.get("function") or {}
+        name = fn.get("name") or "?"
+        args = fn.get("arguments") or ""
+        # Try to pretty-print the args; fall back to raw if not valid JSON
+        pretty = args
+        try:
+            parsed = json.loads(args) if args else {}
+            if isinstance(parsed, dict):
+                kv = ", ".join(f"{k}={json.dumps(v)}" for k, v in parsed.items())
+                pretty = kv
+        except Exception:
+            pass
+        out += f"\n\n---\n\n**→ {name}** `{pretty}`\n\n"
+    return out
+
+
 async def _stream(body: dict):
     """Proxy the SSE stream, translating reasoning_content deltas into content
     deltas, and buffering small chunks until a natural boundary so the UI
     receives whole phrases/sentences rather than one-token-per-flush. Many
     chat UIs render each received delta as a separate visual block, which is
-    why unbuffered streams appear as 'one word per line'."""
+    why unbuffered streams appear as 'one word per line'.
+
+    Also injects visible markdown for tool activity:
+      • at stream start, if the request carries tool_result messages, emit a
+        fenced block with the result so the user sees the previous command's output;
+      • when llama emits tool_calls, emit a readable announcement of each
+        call's name + arguments just before the tool_calls frame.
+    """
     in_think = False
     buf = ""          # reasoning/thinking buffer
     content_buf = ""  # answer buffer (same logic, separate state so think/answer transition is clean)
+    # Accumulates tool_calls across delta chunks; keyed by index (OpenAI sends
+    # tool_call arguments as streamed fragments).
+    pending_tool_calls: dict[int, dict] = {}
     # Real sentence boundaries only — spaces used to cause per-word flushes,
     # which Open WebUI renders as one word per visible line.
     BOUNDARY_CHARS = (".", "!", "?", "\n", ":", ";", ")", "]", "}")
     MAX_BUF = 200     # force-flush at ~1 sentence-length
+
+    # If this request follows a tool execution, emit the tool result as a
+    # visible fenced block BEFORE the llama stream starts — this is how the
+    # user sees the output of each command the agent ran.
+    prelude = _format_tool_result_prelude(body)
+    if prelude:
+        flush = {"choices": [{"index": 0, "delta": {"content": prelude}, "finish_reason": None}]}
+        yield f"data: {json.dumps(flush)}\n\n"
 
     async with client.stream("POST", "/v1/chat/completions", json=body) as r:
         async for raw in r.aiter_lines():
@@ -105,6 +221,9 @@ async def _stream(body: dict):
                 if content_buf:
                     final_text += content_buf
                     content_buf = ""
+                # Tool calls get rendered paired with results in the next
+                # request's prelude; just clear the accumulator here.
+                pending_tool_calls.clear()
                 if final_text:
                     flush = {"choices": [{"index": 0, "delta": {"content": final_text}, "finish_reason": None}]}
                     yield f"data: {json.dumps(flush)}\n\n"
@@ -131,7 +250,9 @@ async def _stream(body: dict):
                 # Tool-call deltas MUST pass through untouched. Drain any
                 # buffered reasoning/content first so the UI sees the think
                 # block end cleanly before the tool call, then emit this
-                # frame as-is with tool_calls preserved.
+                # frame as-is with tool_calls preserved. Also accumulate the
+                # call metadata (name + streamed argument fragments) so we
+                # can render a visible announcement once it's complete.
                 if tool_calls_chunk:
                     drain = ""
                     if buf:
@@ -146,6 +267,17 @@ async def _stream(body: dict):
                     if drain:
                         flush = {"choices": [{"index": 0, "delta": {"content": drain}, "finish_reason": None}]}
                         yield f"data: {json.dumps(flush)}\n\n"
+                    # Merge streamed tool_call fragments into our accumulator
+                    for tc_frag in tool_calls_chunk:
+                        idx = tc_frag.get("index", 0)
+                        slot = pending_tool_calls.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                        if tc_frag.get("id"):
+                            slot["id"] = tc_frag["id"]
+                        fn_frag = tc_frag.get("function") or {}
+                        if fn_frag.get("name"):
+                            slot["function"]["name"] += fn_frag["name"]
+                        if fn_frag.get("arguments"):
+                            slot["function"]["arguments"] += fn_frag["arguments"]
                     # Strip reasoning_content from this frame but keep tool_calls
                     delta.pop("reasoning_content", None)
                     emit_this_chunk = True
@@ -204,6 +336,13 @@ async def _stream(body: dict):
                 if content_buf:
                     drain += content_buf
                     content_buf = ""
+                # Clear accumulated tool_calls at finish_reason — we render
+                # the call+result paired at the start of the NEXT request
+                # via _format_tool_result_prelude, which avoids the
+                # cross-call whitespace trimming that smushed a split layout.
+                finish_reason = next((c.get("finish_reason") for c in chunk.get("choices", []) if c.get("finish_reason")), None)
+                if finish_reason == "tool_calls":
+                    pending_tool_calls.clear()
                 if drain:
                     flush = {"choices": [{"index": 0, "delta": {"content": drain}, "finish_reason": None}]}
                     yield f"data: {json.dumps(flush)}\n\n"
