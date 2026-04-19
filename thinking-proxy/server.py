@@ -147,6 +147,78 @@ def _format_tool_result_prelude(body: dict) -> str:
     return out
 
 
+def _parse_tool_call_blocks(text: str) -> tuple[str, list[dict]]:
+    """Qwen3 sometimes emits tool calls as <tool_call>...</tool_call> XML in
+    content text instead of as OpenAI delta.tool_calls (especially after a
+    tool_result roundtrip — llama's jinja parser doesn't always catch these
+    mid-stream). Extract each block, parse its payload into an OpenAI-style
+    tool_call, and return (cleaned_text, [tool_calls]).
+
+    Handles two payload shapes:
+      1. JSON: {"name": "foo", "arguments": {...}} or with arguments as string.
+      2. XML-ish: <function=foo><parameter=a>1</parameter></function>
+    """
+    import re, secrets
+    out_calls: list[dict] = []
+    cleaned = text
+    # Greedy-but-bounded: match each complete <tool_call>...</tool_call> block
+    pattern = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+    for m in pattern.finditer(text):
+        body = m.group(1).strip()
+        name = None
+        args_obj = None
+        # Try JSON first
+        try:
+            obj = json.loads(body)
+            if isinstance(obj, dict):
+                name = obj.get("name")
+                args_obj = obj.get("arguments")
+                if isinstance(args_obj, str):
+                    try:
+                        args_obj = json.loads(args_obj)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        # Fall back to <function=name>...<parameter=k>v</parameter>... format
+        if not name:
+            fn_match = re.search(r"<function=([^>\s]+)>", body)
+            if fn_match:
+                name = fn_match.group(1)
+                params = {}
+                for pm in re.finditer(r"<parameter=([^>\s]+)>\s*(.*?)\s*</parameter>", body, re.DOTALL):
+                    k = pm.group(1)
+                    v = pm.group(2).strip()
+                    # Try to coerce obvious numeric/bool values
+                    if v.lower() in ("true", "false"):
+                        params[k] = (v.lower() == "true")
+                    else:
+                        try:
+                            params[k] = int(v)
+                        except Exception:
+                            try:
+                                params[k] = float(v)
+                            except Exception:
+                                params[k] = v
+                args_obj = params
+        if not name:
+            # Unparseable — leave the block in content as-is; agent loop will decide
+            continue
+        call_id = "tc_" + secrets.token_hex(10)
+        out_calls.append({
+            "id": call_id,
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": json.dumps(args_obj or {}),
+            },
+        })
+    # Strip successfully-parsed blocks from the visible text
+    if out_calls:
+        cleaned = pattern.sub("", text)
+    return cleaned, out_calls
+
+
 def _format_tool_call_announcement(tool_calls: list[dict]) -> str:
     """Format accumulated tool_calls (name + arguments) as visible markdown
     so the user sees every command the agent runs, not just the final answer."""
@@ -192,6 +264,15 @@ async def _stream(body: dict):
     BOUNDARY_CHARS = (".", "!", "?", "\n", ":", ";", ")", "]", "}")
     MAX_BUF = 200     # force-flush at ~1 sentence-length
 
+    # State for catching Qwen's <tool_call> XML in content (the fallback it
+    # emits after a tool_result roundtrip, which llama's jinja parser misses).
+    # When we see "<tool_call>" start in content, stop emitting content chunks
+    # and accumulate into xml_tc_buf until we see "</tool_call>" — then parse
+    # it into a proper structured tool_call and emit an OpenAI-compliant delta.
+    xml_tc_in = False
+    xml_tc_buf = ""
+    xml_tc_parsed: list[dict] = []  # tool_calls parsed from XML across this run
+
     # If this request follows a tool execution, emit the tool result as a
     # visible fenced block BEFORE the llama stream starts — this is how the
     # user sees the output of each command the agent ran.
@@ -221,12 +302,45 @@ async def _stream(body: dict):
                 if content_buf:
                     final_text += content_buf
                     content_buf = ""
+                # If we ended still inside an unclosed <tool_call>, try one
+                # final parse (Qwen sometimes stops emitting the close tag
+                # but the body is complete enough to recover), and fall back
+                # to flushing the raw buffer so the user sees the attempt.
+                if xml_tc_in and xml_tc_buf:
+                    cleaned, parsed = _parse_tool_call_blocks(xml_tc_buf + "</tool_call>")
+                    if parsed:
+                        xml_tc_parsed.extend(parsed)
+                        for tc in parsed:
+                            fn = tc["function"]["name"]
+                            args_pretty = _pretty_args(tc["function"]["arguments"])
+                            final_text += f"\n\n⏳ _invoking **{fn}** `{args_pretty}`…_\n\n"
+                    else:
+                        final_text += "\n\n_⚠ partial tool_call (truncated):_ " + xml_tc_buf[:300]
+                    xml_tc_buf = ""
+                    xml_tc_in = False
                 # Tool calls get rendered paired with results in the next
                 # request's prelude; just clear the accumulator here.
                 pending_tool_calls.clear()
                 if final_text:
                     flush = {"choices": [{"index": 0, "delta": {"content": final_text}, "finish_reason": None}]}
                     yield f"data: {json.dumps(flush)}\n\n"
+                # If we parsed XML tool_calls but never saw an explicit
+                # finish_reason frame, emit them now with a synthetic
+                # finish_reason=tool_calls frame before [DONE].
+                if xml_tc_parsed:
+                    tc_delta = {
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"tool_calls": [
+                                {**tc, "index": i} for i, tc in enumerate(xml_tc_parsed)
+                            ]},
+                            "finish_reason": None,
+                        }]
+                    }
+                    yield f"data: {json.dumps(tc_delta)}\n\n"
+                    finish_frame = {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}
+                    yield f"data: {json.dumps(finish_frame)}\n\n"
+                    xml_tc_parsed = []
                 yield "data: [DONE]\n\n"
                 continue
             try:
@@ -246,6 +360,44 @@ async def _stream(body: dict):
                 r_chunk = delta.get("reasoning_content")
                 c_chunk = delta.get("content")
                 tool_calls_chunk = delta.get("tool_calls")
+
+                # If we're already inside a <tool_call>...</tool_call> XML
+                # block, redirect EVERY subsequent token (content OR
+                # reasoning) into the xml_tc_buf until we see the close tag.
+                # Qwen sometimes emits the tool-call body via the reasoning
+                # channel after opening the XML block in content — without
+                # this, the buffer never closes and the raw "<tool_call>"
+                # leaks to the user.
+                if xml_tc_in:
+                    frag = (r_chunk or "") + (c_chunk or "")
+                    if frag:
+                        xml_tc_buf += frag
+                    delta.pop("reasoning_content", None)
+                    if "</tool_call>" in xml_tc_buf:
+                        cleaned, parsed = _parse_tool_call_blocks(xml_tc_buf)
+                        if parsed:
+                            xml_tc_parsed.extend(parsed)
+                            placeholder = ""
+                            for tc in parsed:
+                                fn = tc["function"]["name"]
+                                args_pretty = _pretty_args(tc["function"]["arguments"])
+                                placeholder += f"\n\n⏳ _invoking **{fn}** `{args_pretty}`…_\n\n"
+                            content_buf = cleaned
+                            xml_tc_buf = ""
+                            xml_tc_in = False
+                            delta["content"] = placeholder
+                            emit_this_chunk = True
+                        else:
+                            # Parsing failed — flush whatever's in the buffer
+                            # as plain content so the user sees the attempt
+                            # rather than it vanishing.
+                            delta["content"] = xml_tc_buf
+                            xml_tc_buf = ""
+                            xml_tc_in = False
+                            emit_this_chunk = True
+                    else:
+                        delta["content"] = ""
+                    continue
 
                 # Tool-call deltas MUST pass through untouched. Drain any
                 # buffered reasoning/content first so the UI sees the think
@@ -301,6 +453,73 @@ async def _stream(body: dict):
                         delta["content"] = ""
 
                 elif c_chunk is not None:
+                    # Before anything else: if content_buf+c_chunk ends with
+                    # a prefix of "<tool_call>" (e.g. "...\n<" or "<tool"),
+                    # we MUST hold back that tail from any boundary-flush so
+                    # we don't leak a partial open-tag to the user. Split
+                    # into (safe_to_emit, must_hold).
+                    def _split_hold(s: str) -> tuple[str, str]:
+                        marker = "<tool_call>"
+                        # Longest suffix of s that is a prefix of marker
+                        for i in range(min(len(s), len(marker)), 0, -1):
+                            if marker.startswith(s[-i:]):
+                                return s[:-i], s[-i:]
+                        return s, ""
+
+                    # Intercept Qwen's <tool_call>...</tool_call> XML here: we
+                    # never want raw tool-call markup leaking to the user (it's
+                    # scary looking and the underlying call never executes
+                    # unless we convert it to delta.tool_calls).
+                    if xml_tc_in or "<tool_call>" in (content_buf + c_chunk):
+                        # Fold pending content_buf into the XML buffer the
+                        # first time we detect the start tag
+                        if not xml_tc_in:
+                            combined = content_buf + c_chunk
+                            idx = combined.find("<tool_call>")
+                            # Anything before the tag is real content — flush
+                            # it through the normal buffered path
+                            pre = combined[:idx]
+                            xml_tc_buf = combined[idx:]
+                            content_buf = ""
+                            xml_tc_in = True
+                            if pre and in_think:
+                                delta["content"] = buf + _THINK_SUFFIX + pre
+                                buf = ""
+                                in_think = False
+                                emit_this_chunk = True
+                            elif pre:
+                                delta["content"] = pre
+                                emit_this_chunk = True
+                            else:
+                                delta["content"] = ""
+                        else:
+                            xml_tc_buf += c_chunk
+                            delta["content"] = ""
+                        # Once we see the close tag, parse every complete
+                        # <tool_call>…</tool_call> block in the buffer into a
+                        # structured tool_call, emit a placeholder content so
+                        # the user knows we're executing, and keep any
+                        # trailing text after the last </tool_call> in the
+                        # normal content_buf for future emission.
+                        if "</tool_call>" in xml_tc_buf:
+                            cleaned, parsed = _parse_tool_call_blocks(xml_tc_buf)
+                            if parsed:
+                                xml_tc_parsed.extend(parsed)
+                                # User-facing placeholder per call
+                                placeholder = ""
+                                for tc in parsed:
+                                    fn = tc["function"]["name"]
+                                    args_pretty = _pretty_args(tc["function"]["arguments"])
+                                    placeholder += f"\n\n⏳ _invoking **{fn}** `{args_pretty}`…_\n\n"
+                                # Preserve any trailing text after final </tool_call>
+                                content_buf = cleaned
+                                xml_tc_buf = ""
+                                xml_tc_in = False
+                                existing = delta.get("content") or ""
+                                delta["content"] = existing + placeholder
+                                emit_this_chunk = True
+                        continue  # skip normal content-buffering for this delta
+
                     # Answer tokens → also buffer so Open WebUI renders phrases, not words
                     to_emit = ""
                     if in_think:
@@ -310,10 +529,17 @@ async def _stream(body: dict):
                         in_think = False
                     content_buf += c_chunk
                     if any(b in c_chunk for b in BOUNDARY_CHARS) or len(content_buf) >= MAX_BUF:
-                        to_emit += content_buf
-                        content_buf = ""
-                        emit_this_chunk = True
-                        delta["content"] = to_emit
+                        # Hold back any trailing prefix-of-"<tool_call>" so
+                        # a partial open-tag can never leak to the user on
+                        # a boundary flush.
+                        safe, hold = _split_hold(content_buf)
+                        to_emit += safe
+                        content_buf = hold
+                        if to_emit:
+                            emit_this_chunk = True
+                            delta["content"] = to_emit
+                        else:
+                            delta["content"] = ""
                     elif to_emit:
                         delta["content"] = to_emit
                         emit_this_chunk = True
@@ -336,6 +562,19 @@ async def _stream(body: dict):
                 if content_buf:
                     drain += content_buf
                     content_buf = ""
+                # Recover any unclosed <tool_call> buffer at finish
+                if xml_tc_in and xml_tc_buf:
+                    cleaned, parsed = _parse_tool_call_blocks(xml_tc_buf + "</tool_call>")
+                    if parsed:
+                        xml_tc_parsed.extend(parsed)
+                        for tc in parsed:
+                            fn = tc["function"]["name"]
+                            args_pretty = _pretty_args(tc["function"]["arguments"])
+                            drain += f"\n\n⏳ _invoking **{fn}** `{args_pretty}`…_\n\n"
+                    else:
+                        drain += "\n\n_⚠ partial tool_call (truncated):_ " + xml_tc_buf[:300]
+                    xml_tc_buf = ""
+                    xml_tc_in = False
                 # Clear accumulated tool_calls at finish_reason — we render
                 # the call+result paired at the start of the NEXT request
                 # via _format_tool_result_prelude, which avoids the
@@ -346,6 +585,27 @@ async def _stream(body: dict):
                 if drain:
                     flush = {"choices": [{"index": 0, "delta": {"content": drain}, "finish_reason": None}]}
                     yield f"data: {json.dumps(flush)}\n\n"
+
+                # If we parsed <tool_call> XML out of content during this run,
+                # emit it now as a structured tool_calls delta and override
+                # finish_reason to "tool_calls" so OpenClaw actually executes
+                # them rather than treating the whole turn as a final answer.
+                if xml_tc_parsed:
+                    tc_delta = {
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"tool_calls": [
+                                {**tc, "index": i} for i, tc in enumerate(xml_tc_parsed)
+                            ]},
+                            "finish_reason": None,
+                        }]
+                    }
+                    yield f"data: {json.dumps(tc_delta)}\n\n"
+                    # Rewrite the final frame to finish_reason=tool_calls
+                    for ch in chunk.get("choices", []):
+                        if ch.get("finish_reason"):
+                            ch["finish_reason"] = "tool_calls"
+                    xml_tc_parsed = []
 
             yield f"data: {json.dumps(chunk)}\n\n"
 
