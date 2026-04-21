@@ -64,7 +64,7 @@
             "api": "openai-completions",
             "reasoning": true,
             "input": ["text"],
-            "contextWindow": 65536,
+            "contextWindow": 32768,
             "maxTokens": 4096,
             "compat": {
               "supportsTools": true,
