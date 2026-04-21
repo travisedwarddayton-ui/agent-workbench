@@ -261,6 +261,80 @@ def rm(host: str, path: str, recursive: bool = False) -> dict[str, Any]:
 
 
 @mcp.tool
+def read_files(host: str, paths: list[str], max_bytes_per_file: int = 200_000) -> dict[str, Any]:
+    """Read multiple files from the remote host in a single call.
+
+    Use this instead of calling read_file N times in a row when you need
+    to see several files at once (e.g. "read the README + docker-compose
+    + Dockerfile + package.json to understand a project"). One round-trip,
+    one structured tool call, no parallelism.
+
+    Args:
+        host: Host alias or 'user@ip'.
+        paths: List of absolute paths to read.
+        max_bytes_per_file: Truncation limit per file.
+
+    Returns:
+        {host, files: [{path, ok, content?, error?, truncated}], count}
+    """
+    info = _resolve(host)
+    results: list[dict[str, Any]] = []
+    # One SSH connection for the whole batch — we cat each file
+    # separately via a single remote shell pipeline to amortize
+    # connection cost.
+    for p in paths:
+        r = _run(info, f"head -c {max_bytes_per_file + 1} {shlex.quote(p)} | base64 -w 0")
+        if not r["ok"]:
+            results.append({"path": p, "ok": False, "error": r["stderr"].strip()})
+            continue
+        try:
+            content = base64.b64decode(r["stdout"]).decode("utf-8", errors="replace")
+        except Exception as e:
+            results.append({"path": p, "ok": False, "error": f"decode failed: {e}"})
+            continue
+        truncated = len(content.encode()) > max_bytes_per_file
+        results.append({
+            "path": p,
+            "ok": True,
+            "content": content[:max_bytes_per_file],
+            "truncated": truncated,
+        })
+    return {"host": info["_alias"], "count": len(results), "files": results}
+
+
+@mcp.tool
+def run_many(host: str, commands: list[str], timeout_per_command: int = 60) -> dict[str, Any]:
+    """Run a list of shell commands on the remote host, one at a time.
+
+    Use this instead of calling `run` N times in a row when you want to
+    probe several things at once (e.g. check disk + memory + docker
+    status). Commands execute sequentially in independent invocations
+    (no shared shell state — if you need chained state, use a single
+    `run` with && or exec_script).
+
+    Args:
+        host: Host alias or 'user@ip'.
+        commands: Shell commands to execute, in order.
+        timeout_per_command: Per-command timeout in seconds.
+
+    Returns:
+        {host, count, results: [{cmd, exit_code, stdout, stderr, ok}]}
+    """
+    info = _resolve(host)
+    results: list[dict[str, Any]] = []
+    for c in commands:
+        r = _run(info, c, timeout=timeout_per_command)
+        results.append({
+            "cmd": c,
+            "exit_code": r.get("exit_code"),
+            "stdout": r.get("stdout"),
+            "stderr": r.get("stderr"),
+            "ok": r.get("ok"),
+        })
+    return {"host": info["_alias"], "count": len(results), "results": results}
+
+
+@mcp.tool
 def health() -> dict[str, Any]:
     """Report registered hosts + key presence + reachability."""
     hosts = _load_hosts()

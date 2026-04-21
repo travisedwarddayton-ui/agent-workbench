@@ -283,6 +283,25 @@ def _merge_non_stream(data: dict) -> dict:
     return data
 
 
+def _enforce_serial_tool_calls(body: dict) -> None:
+    """Set parallel_tool_calls=false whenever the request carries tools.
+
+    Qwen3 otherwise emits multiple <tool_call>...</tool_call> XML blocks
+    in a single response when it wants parallel calls. llama.cpp's
+    built-in chat-template parser only converts the FIRST block to a
+    structured tool_calls delta; the 2nd+ blocks leak to content as
+    raw text and the agent loop can't execute them.
+
+    OpenAI's parallel_tool_calls=false is the canonical way to force
+    one tool call per turn. Qwen respects it (trained to). Downside is
+    +3-5s on 'read 10 files' workloads — recovered by the batch tools
+    (remote__read_files, remote__run_many) which let one structured
+    call do the work of ten.
+    """
+    if body.get("tools") and "parallel_tool_calls" not in body:
+        body["parallel_tool_calls"] = False
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(req: Request):
     body = await req.json()
@@ -290,6 +309,7 @@ async def chat_completions(req: Request):
         if body.get("stream"):
             return StreamingResponse(_canned_meta_response(body, True), media_type="text/event-stream")
         return JSONResponse(_canned_meta_response(body, False))
+    _enforce_serial_tool_calls(body)
     if body.get("stream"):
         return StreamingResponse(_stream(body), media_type="text/event-stream")
     r = await client.post("/v1/chat/completions", json=body)
