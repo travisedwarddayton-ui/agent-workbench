@@ -321,28 +321,31 @@ async def _stream(body: dict):
         return s, ""
 
     async def _flush_xml_recovery():
-        """At stream end, scan both emitted buffers for <tool_call>
-        blocks. Yield a structured tool_calls delta + synthetic
-        finish_reason=tool_calls if any were found. Drain any held
-        trailing text back to the user as plain content."""
+        """At stream end, scan the REASONING buffer only for leaked
+        <tool_call> XML. Content-channel XML is llama.cpp's domain —
+        it already parses the first <tool_call> there into a structured
+        delta. Scanning content here would double-emit every tool_call.
+
+        Reasoning is llama's blind spot: Qwen3 on turn-2+ emits tool
+        calls inside <think> blocks, which llama routes to
+        reasoning_content and never parses. THAT'S the leak we
+        recover. Scan only there.
+        """
         nonlocal pending_content_tail, pending_reasoning_tail
-        # Drain pending tails (safe trailing text we held back in case
-        # they were the start of a tool_call tag)
+        # Drain pending tails — these are held-back prefixes that
+        # might still become "<tool_call>" but didn't
         if pending_content_tail:
             flush = {"choices": [{"index": 0, "delta": {"content": pending_content_tail}, "finish_reason": None}]}
             yield f"data: {json.dumps(flush)}\n\n"
             pending_content_tail = ""
         if pending_reasoning_tail:
-            # Reasoning tail: wrap as italic if we were in think mode
-            flush_text = pending_reasoning_tail
-            flush = {"choices": [{"index": 0, "delta": {"content": flush_text}, "finish_reason": None}]}
+            flush = {"choices": [{"index": 0, "delta": {"content": pending_reasoning_tail}, "finish_reason": None}]}
             yield f"data: {json.dumps(flush)}\n\n"
             pending_reasoning_tail = ""
-        # Scan both channels for XML blocks
-        scan_text = emitted_content + "\n" + emitted_reasoning
-        if "<tool_call>" not in scan_text:
+        # Only scan reasoning — content is llama's territory
+        if "<tool_call>" not in emitted_reasoning:
             return
-        _, parsed = _parse_qwen_tool_call_blocks(scan_text)
+        _, parsed = _parse_qwen_tool_call_blocks(emitted_reasoning)
         if not parsed:
             return
         tc_delta = {
@@ -470,11 +473,13 @@ async def _stream(body: dict):
                     delta["content"] = prefix + visible_c
                 # tool_calls deltas pass through untouched.
 
-            # If this chunk has a finish_reason AND we have XML buffered
-            # in either channel, blank the finish_reason on this chunk
-            # and let _flush_xml_recovery emit its own finish frame.
-            combined_scan = emitted_content + emitted_reasoning + pending_content_tail + pending_reasoning_tail
-            if saw_finish and "<tool_call>" in combined_scan:
+            # If this chunk has a finish_reason AND we have XML in the
+            # REASONING channel (llama's blind spot), blank finish_reason
+            # so _flush_xml_recovery can emit its own finish frame after
+            # the recovered tool_calls. Content-channel XML is llama's
+            # problem — we don't touch it.
+            reasoning_scan = emitted_reasoning + pending_reasoning_tail
+            if saw_finish and "<tool_call>" in reasoning_scan:
                 for ch in chunk.get("choices", []):
                     if ch.get("finish_reason"):
                         ch["finish_reason"] = None
