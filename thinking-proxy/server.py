@@ -62,6 +62,82 @@ def _pretty_args(args: str) -> str:
     return args
 
 
+def _parse_qwen_tool_call_blocks(text: str) -> tuple[str, list[dict]]:
+    """Extract Qwen's <tool_call>…</tool_call> XML blocks from leaked
+    content into structured OpenAI tool_calls.
+
+    Why this exists: llama.cpp's Qwen3 chat-template parser catches the
+    FIRST <tool_call> block but doesn't stop generation there — Qwen
+    continues emitting, and subsequent tool calls arrive as raw XML in
+    content. Even with parallel_tool_calls=false, this happens because
+    Qwen chains tool calls sequentially within a single response.
+
+    This function is a last-line recovery: at end of stream, scan the
+    accumulated content for leaked blocks and convert them to proper
+    tool_calls. Accepts JSON {"name":..,"arguments":...} or Qwen's
+    alternate <function=name><parameter=k>v</parameter></function>
+    payload.
+    """
+    import re, secrets
+    out_calls: list[dict] = []
+    pattern = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+    for m in pattern.finditer(text):
+        body = m.group(1).strip()
+        name = None
+        args_obj = None
+        try:
+            obj = json.loads(body)
+            if isinstance(obj, dict):
+                name = obj.get("name")
+                args_obj = obj.get("arguments")
+                if isinstance(args_obj, str):
+                    try:
+                        args_obj = json.loads(args_obj)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        if not name:
+            fn_match = re.search(r"<function=([^>\s]+)>", body)
+            if fn_match:
+                name = fn_match.group(1)
+                params: dict = {}
+                for pm in re.finditer(
+                    r"<parameter=([^>\s]+)>\s*(.*?)\s*</parameter>",
+                    body, re.DOTALL,
+                ):
+                    k = pm.group(1)
+                    v = pm.group(2).strip()
+                    # Try JSON-decode first (for lists/dicts), then
+                    # fall back to scalar coercion.
+                    try:
+                        params[k] = json.loads(v)
+                    except Exception:
+                        if v.lower() in ("true", "false"):
+                            params[k] = v.lower() == "true"
+                        else:
+                            try:
+                                params[k] = int(v)
+                            except Exception:
+                                try:
+                                    params[k] = float(v)
+                                except Exception:
+                                    params[k] = v
+                args_obj = params
+        if not name:
+            continue
+        out_calls.append({
+            "id": "tc_" + secrets.token_hex(10),
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": json.dumps(args_obj or {}),
+            },
+        })
+    cleaned = pattern.sub("", text) if out_calls else text
+    return cleaned, out_calls
+
+
 def _format_tool_result_prelude(body: dict) -> str:
     """If this chat-completion request carries one or more tool_result
     messages at the tail, emit a paired (call + result) block for each so
@@ -200,24 +276,103 @@ def _canned_meta_response(body: dict, streaming: bool):
 
 
 async def _stream(body: dict):
-    """Stream llama.cpp's SSE response. Inject at stream start a paired
-    call+result block for any tool_result messages in the request, so
-    the user sees every command and its output inline. Wrap reasoning
-    chunks in markdown italics. Leave tool_calls deltas untouched —
-    llama.cpp now emits them as structured OpenAI deltas natively.
+    """Stream llama.cpp's SSE response with:
+
+    1. Tool-result prelude: paired call+result block for each tool_result
+       message in the incoming request, emitted at stream start.
+
+    2. Reasoning italics: wrap reasoning_content in markdown italics.
+
+    3. XML recovery: accumulate content separately; at stream end,
+       scan it for any leaked <tool_call>…</tool_call> blocks
+       (llama.cpp parses the FIRST tool call but lets Qwen keep
+       generating; subsequent tool calls arrive as raw XML even with
+       parallel_tool_calls=false). Convert them to structured
+       tool_calls deltas and force finish_reason=tool_calls.
     """
     prelude = _format_tool_result_prelude(body)
     if prelude:
-        flush = {
-            "choices": [{
-                "index": 0,
-                "delta": {"content": prelude},
-                "finish_reason": None,
-            }]
-        }
+        flush = {"choices": [{"index": 0, "delta": {"content": prelude}, "finish_reason": None}]}
         yield f"data: {json.dumps(flush)}\n\n"
 
     in_think = False
+    # Accumulate every content and reasoning chunk forwarded so we can
+    # scan both channels at stream end for leaked <tool_call> XML.
+    # Qwen3 on turn-2+ (after a tool_result) emits the tool call inside
+    # its <think> block, so the XML arrives via reasoning_content even
+    # though structurally it's a tool call.
+    emitted_content = ""
+    emitted_reasoning = ""
+    # Hold back trailing suffix that could still become "<tool_call>"
+    # across chunk boundaries. Separate per channel since reasoning
+    # and content arrive in different chunks.
+    pending_content_tail = ""
+    pending_reasoning_tail = ""
+    # Track whether upstream already emitted structured tool_calls
+    # deltas — if it did, recovery only kicks in for additional
+    # unstructured blocks beyond them.
+    upstream_emitted_tool_calls = False
+
+    def _split_hold(s: str) -> tuple[str, str]:
+        marker = "<tool_call>"
+        for i in range(min(len(s), len(marker)), 0, -1):
+            if marker.startswith(s[-i:]):
+                return s[:-i], s[-i:]
+        return s, ""
+
+    async def _flush_xml_recovery():
+        """At stream end, scan both emitted buffers for <tool_call>
+        blocks. Yield a structured tool_calls delta + synthetic
+        finish_reason=tool_calls if any were found. Drain any held
+        trailing text back to the user as plain content."""
+        nonlocal pending_content_tail, pending_reasoning_tail
+        # Drain pending tails (safe trailing text we held back in case
+        # they were the start of a tool_call tag)
+        if pending_content_tail:
+            flush = {"choices": [{"index": 0, "delta": {"content": pending_content_tail}, "finish_reason": None}]}
+            yield f"data: {json.dumps(flush)}\n\n"
+            pending_content_tail = ""
+        if pending_reasoning_tail:
+            # Reasoning tail: wrap as italic if we were in think mode
+            flush_text = pending_reasoning_tail
+            flush = {"choices": [{"index": 0, "delta": {"content": flush_text}, "finish_reason": None}]}
+            yield f"data: {json.dumps(flush)}\n\n"
+            pending_reasoning_tail = ""
+        # Scan both channels for XML blocks
+        scan_text = emitted_content + "\n" + emitted_reasoning
+        if "<tool_call>" not in scan_text:
+            return
+        _, parsed = _parse_qwen_tool_call_blocks(scan_text)
+        if not parsed:
+            return
+        tc_delta = {
+            "choices": [{
+                "index": 0,
+                "delta": {"tool_calls": [
+                    {**tc, "index": i} for i, tc in enumerate(parsed)
+                ]},
+                "finish_reason": None,
+            }]
+        }
+        yield f"data: {json.dumps(tc_delta)}\n\n"
+        finish = {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}
+        yield f"data: {json.dumps(finish)}\n\n"
+
+    # Small request-side dump (what we're sending to llama)
+    if os.getenv("DEBUG_DUMP") == "1":
+        try:
+            import time as _t
+            with open(os.getenv("DEBUG_DUMP_PATH", "/tmp/tp.dump.jsonl"), "a") as fh:
+                fh.write(json.dumps({
+                    "ts": _t.time(), "event": "request",
+                    "has_tools": bool(body.get("tools")),
+                    "tool_count": len(body.get("tools") or []),
+                    "parallel_tool_calls": body.get("parallel_tool_calls"),
+                    "messages_count": len(body.get("messages") or []),
+                    "last_msg_role": (body.get("messages") or [{}])[-1].get("role"),
+                }) + "\n")
+        except Exception:
+            pass
 
     async with client.stream("POST", "/v1/chat/completions", json=body) as r:
         async for raw in r.aiter_lines():
@@ -228,13 +383,21 @@ async def _stream(body: dict):
                 yield raw + "\n"
                 continue
             payload = raw[5:].strip()
+            # Dump every llama chunk for diagnosis
+            if os.getenv("DEBUG_DUMP") == "1":
+                try:
+                    import time as _t
+                    with open(os.getenv("DEBUG_DUMP_PATH", "/tmp/tp.dump.jsonl"), "a") as fh:
+                        fh.write(json.dumps({"ts": _t.time(), "event": "upstream_chunk", "raw": payload[:800]}) + "\n")
+                except Exception:
+                    pass
             if payload == "[DONE]":
-                # If the stream closed while still in reasoning (no
-                # answer content), close the italics so the next thing
-                # is paragraph-separated.
+                async for frame in _flush_xml_recovery():
+                    yield frame
                 if in_think:
                     flush = {"choices": [{"index": 0, "delta": {"content": _THINK_SUFFIX}, "finish_reason": None}]}
                     yield f"data: {json.dumps(flush)}\n\n"
+                    in_think = False
                 yield "data: [DONE]\n\n"
                 continue
             try:
@@ -243,31 +406,82 @@ async def _stream(body: dict):
                 yield raw + "\n"
                 continue
 
+            saw_finish = False
             for choice in chunk.get("choices", []):
-                delta = choice.get("delta")
-                if not delta:
-                    continue
-                # llama.cpp uses `reasoning_content` (deepseek format).
-                # Some engines use `reasoning` (singular) — accept both
-                # in case we ever swap the serving engine again.
+                delta = choice.get("delta") or {}
+                if choice.get("finish_reason"):
+                    saw_finish = True
+                if delta.get("tool_calls"):
+                    upstream_emitted_tool_calls = True
                 r_chunk = delta.get("reasoning_content") or delta.get("reasoning")
                 c_chunk = delta.get("content")
 
                 if r_chunk:
-                    if not in_think:
-                        delta["content"] = _THINK_PREFIX + r_chunk
-                        in_think = True
+                    # Reasoning channel: hold back any partial
+                    # "<tool_call>" prefix AND accumulate the full text
+                    # so we can scan for complete XML blocks at stream
+                    # end. If we see the XML, we do NOT emit it to the
+                    # user (avoid showing raw XML as italic thinking).
+                    combined_r = pending_reasoning_tail + r_chunk
+                    safe_r, hold_r = _split_hold(combined_r)
+                    pending_reasoning_tail = hold_r
+                    emitted_reasoning += safe_r
+                    # Strip any COMPLETE <tool_call>…</tool_call> blocks
+                    # from the user-visible reasoning so the italic
+                    # thinking display doesn't show raw XML. Recovery
+                    # will re-emit them as structured tool_calls.
+                    if "<tool_call>" in safe_r:
+                        import re as _re
+                        visible_r = _re.sub(r"<tool_call>.*?</tool_call>", "", safe_r, flags=_re.DOTALL)
+                        # If we're in the middle of a block (no close
+                        # yet) suppress emission entirely for this chunk.
+                        if "<tool_call>" in visible_r:
+                            visible_r = visible_r.split("<tool_call>")[0]
                     else:
-                        delta["content"] = r_chunk
+                        visible_r = safe_r
+                    if visible_r:
+                        if not in_think:
+                            delta["content"] = _THINK_PREFIX + visible_r
+                            in_think = True
+                        else:
+                            delta["content"] = visible_r
+                    else:
+                        delta["content"] = ""
                     delta.pop("reasoning_content", None)
                     delta.pop("reasoning", None)
-                elif c_chunk is not None and in_think:
-                    # Transition from reasoning → answer: close italics.
-                    delta["content"] = _THINK_SUFFIX + c_chunk
-                    in_think = False
+                elif c_chunk is not None:
+                    prefix = ""
+                    if in_think:
+                        prefix = _THINK_SUFFIX
+                        in_think = False
+                    combined = pending_content_tail + c_chunk
+                    safe, hold = _split_hold(combined)
+                    pending_content_tail = hold
+                    emitted_content += safe
+                    # Strip any COMPLETE <tool_call> blocks from
+                    # visible content too (if Qwen emits them here).
+                    if "<tool_call>" in safe:
+                        import re as _re
+                        visible_c = _re.sub(r"<tool_call>.*?</tool_call>", "", safe, flags=_re.DOTALL)
+                        if "<tool_call>" in visible_c:
+                            visible_c = visible_c.split("<tool_call>")[0]
+                    else:
+                        visible_c = safe
+                    delta["content"] = prefix + visible_c
                 # tool_calls deltas pass through untouched.
 
+            # If this chunk has a finish_reason AND we have XML buffered
+            # in either channel, blank the finish_reason on this chunk
+            # and let _flush_xml_recovery emit its own finish frame.
+            combined_scan = emitted_content + emitted_reasoning + pending_content_tail + pending_reasoning_tail
+            if saw_finish and "<tool_call>" in combined_scan:
+                for ch in chunk.get("choices", []):
+                    if ch.get("finish_reason"):
+                        ch["finish_reason"] = None
             yield f"data: {json.dumps(chunk)}\n\n"
+            if saw_finish:
+                async for frame in _flush_xml_recovery():
+                    yield frame
 
 
 def _merge_non_stream(data: dict) -> dict:
