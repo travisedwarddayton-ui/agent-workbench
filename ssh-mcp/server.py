@@ -65,6 +65,27 @@ def _ssh_base(host_info: dict[str, Any]) -> list[str]:
 
 
 def _run(host_info: dict[str, Any], remote_cmd: str, timeout: int = 120) -> dict[str, Any]:
+    # Local transport: run directly via subprocess with no SSH. Used for
+    # the "workbench" alias so the agent can inspect its own container
+    # without an SSH daemon. Same return shape as the remote path.
+    if host_info.get("transport") == "local":
+        try:
+            r = subprocess.run(
+                ["sh", "-c", remote_cmd],
+                capture_output=True, text=True, timeout=timeout,
+                cwd=host_info.get("default_workdir") or None,
+            )
+            return {
+                "host": host_info["_alias"],
+                "exit_code": r.returncode,
+                "stdout": r.stdout,
+                "stderr": r.stderr,
+                "ok": r.returncode == 0,
+            }
+        except subprocess.TimeoutExpired:
+            return {"host": host_info["_alias"], "exit_code": -1, "stdout": "", "stderr": "timeout", "ok": False}
+        except Exception as e:
+            return {"host": host_info["_alias"], "exit_code": -1, "stdout": "", "stderr": str(e), "ok": False}
     argv = _ssh_base(host_info) + [remote_cmd]
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
@@ -332,6 +353,60 @@ def run_many(host: str, commands: list[str], timeout_per_command: int = 60) -> d
             "ok": r.get("ok"),
         })
     return {"host": info["_alias"], "count": len(results), "results": results}
+
+
+@mcp.tool
+def introspect(host: str = "workbench") -> dict[str, Any]:
+    """Inspect LIVE runtime state of a host in one call. Use this when
+    the user asks "describe your architecture", "what's running", "show
+    me your setup", or anything that demands ground truth about current
+    services/ports/GPU rather than a recitation from memory.
+
+    Runs a curated set of probes and returns a structured dict:
+      - services:    `supervisorctl status` (service name, pid, uptime)
+      - listening:   `ss -tlnp` (open TCP ports, who owns them)
+      - gpu:         `nvidia-smi` name + memory used/free (if present)
+      - hostname:    `hostname` and container OS
+      - free_mem:    `free -h` top line
+      - disk:        `df -h` on `/`, `/models`, `/workspace`
+
+    Args:
+        host: Host alias to inspect. Default 'workbench' (self).
+
+    Returns:
+        A dict with each probe's raw output keyed by name, plus a `summary`
+        list the agent can directly render or narrate. Never reads from
+        memory — always reflects current reality.
+    """
+    info = _resolve(host)
+    probes = {
+        "hostname":   "hostname && cat /etc/os-release 2>/dev/null | grep -E '^(NAME|VERSION)=' | head -4",
+        # supervisor.sock is 0700 root — use sudo (NOPASSWD is configured)
+        "services":   "sudo -n supervisorctl -c /etc/supervisor/supervisord.conf status 2>/dev/null || supervisorctl status 2>/dev/null || echo 'no supervisord'",
+        # Authoritative listening-port scan via /proc/net/tcp[6] plus
+        # inode→pid resolution via /proc/*/fd. Shipped as a helper
+        # script because lsof misses listeners in some container
+        # setups and mawk lacks strtonum for hex decode.
+        "listening":  "sudo -n /opt/venv/bin/python /opt/ssh-mcp/listening_ports.py 2>/dev/null || /opt/venv/bin/python /opt/ssh-mcp/listening_ports.py 2>/dev/null",
+        "gpu":        "nvidia-smi --query-gpu=name,memory.used,memory.free,utilization.gpu --format=csv,noheader 2>&1 | head -3 || echo 'no nvidia-smi'",
+        "free_mem":   "free -h | head -3",
+        "disk":       "df -h / /models /workspace 2>/dev/null | head -6",
+        "processes":  "ps -eo pid,user,comm,rss --sort=-rss | head -15",
+    }
+    results: dict[str, Any] = {}
+    for key, cmd in probes.items():
+        r = _run(info, cmd, timeout=15)
+        results[key] = {
+            "cmd": cmd,
+            "stdout": r.get("stdout", "").strip(),
+            "stderr": r.get("stderr", "").strip(),
+            "ok": r.get("ok"),
+        }
+    return {
+        "host": info["_alias"],
+        "transport": info.get("transport", "ssh"),
+        "probes": results,
+    }
 
 
 @mcp.tool

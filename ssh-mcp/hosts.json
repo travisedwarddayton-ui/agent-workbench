@@ -1,4 +1,14 @@
 {
+  "workbench": {
+    "transport": "local",
+    "hostname": "127.0.0.1",
+    "user": "workbench",
+    "port": 0,
+    "default_workdir": "/workspace",
+    "sudo_available": true,
+    "os": "Debian (container)",
+    "notes": "The workbench container itself (where this agent runs). Commands execute via local subprocess — no SSH. Use this to inspect live runtime state: supervisorctl status, ss -tlnp, nvidia-smi, read any file under /workspace or /opt or /etc/supervisor. ALWAYS prefer this over reciting architecture from memory or persona."
+  },
   "laptop": {
     "hostname": "192.168.1.36",
     "user": "mars",
