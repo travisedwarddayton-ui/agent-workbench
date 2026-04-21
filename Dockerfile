@@ -16,8 +16,10 @@ RUN cargo build --workspace --release
 
 #──────────────────────────────────────────────────────────────────────────────
 # Stage 2: final image, based on llama.cpp server-cuda
+# Pinned to a specific build so rebuilds are deterministic. Bump this
+# when we actively want a newer llama.cpp with tested tool-call behavior.
 #──────────────────────────────────────────────────────────────────────────────
-FROM ghcr.io/ggml-org/llama.cpp:server-cuda
+FROM ghcr.io/ggml-org/llama.cpp:server-cuda-b8864
 
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=UTC \
@@ -64,7 +66,12 @@ RUN python3 -m venv /opt/venv \
         "matplotlib" \
         "numpy" \
         "requests" \
+        "httpx" \
+        "fastapi" \
+        "uvicorn[standard]" \
         "fastmcp>=2.0" \
+        "mcp" \
+        "paramiko" \
         "neo4j>=5.20" \
     && /opt/venv/bin/python -m ipykernel install --sys-prefix --name workbench --display-name "Workbench (Qwen3.6)"
 
@@ -101,11 +108,13 @@ COPY supervisord.conf /etc/supervisor/supervisord.conf
 COPY entrypoint.sh    /usr/local/bin/entrypoint.sh
 COPY claw-launch.sh   /usr/local/bin/claw-launch.sh
 COPY config/          /opt/workbench-defaults/config/
+COPY workspace/claude-mini/PERSONA.md /opt/workbench-defaults/PERSONA.md
 COPY mem-mcp/         /opt/mem-mcp/
 COPY oma-mcp/         /opt/oma-mcp/
 COPY templates/       /opt/templates/
 COPY thinking-proxy/  /opt/thinking-proxy/
 COPY ssh-mcp/         /opt/ssh-mcp/
+COPY webui-gatekeeper/ /opt/webui-gatekeeper/
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/claw-launch.sh \
     && mkdir -p /etc/jupyter \
     && cp /opt/workbench-defaults/config/jupyter_server_config.py /etc/jupyter/jupyter_server_config.py \

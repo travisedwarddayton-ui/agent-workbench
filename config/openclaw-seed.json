@@ -1,0 +1,90 @@
+{
+  "gateway": {
+    "auth": { "mode": "token", "token": "workbench-lan" },
+    "controlUi": {
+      "allowedOrigins": ["*"],
+      "dangerouslyDisableDeviceAuth": true,
+      "allowInsecureAuth": true
+    },
+    "remote": { "token": "workbench-lan" },
+    "http": { "endpoints": { "chatCompletions": { "enabled": true } } }
+  },
+  "meta": {
+    "lastTouchedVersion": "2026.4.15"
+  },
+  "mcp": {
+    "servers": {
+      "oma":    { "url": "http://127.0.0.1:8766/sse" },
+      "memory": { "url": "http://127.0.0.1:8765/sse" },
+      "remote": { "url": "http://127.0.0.1:8767/sse" }
+    }
+  },
+  "agents": {
+    "defaults": {
+      "params": {
+        "modelProvider": "local-qwen",
+        "model": "qwen3.6-35b-a3b"
+      },
+      "thinkingDefault": "high"
+    },
+    "list": [
+      {
+        "id": "claude-mini",
+        "default": true,
+        "name": "Claude-mini",
+        "workspace": "/workspace/claude-mini",
+        "systemPromptFile": "/workspace/claude-mini/PERSONA.md",
+        "reasoningDefault": "stream",
+        "thinkingDefault": "low"
+      },
+      {
+        "id": "main",
+        "default": false,
+        "name": "Main",
+        "workspace": "/home/workbench/.openclaw/.openclaw/workspace",
+        "systemPromptFile": "/workspace/claude-mini/PERSONA.md",
+        "reasoningDefault": "stream",
+        "thinkingDefault": "low"
+      }
+    ]
+  },
+  "models": {
+    "mode": "merge",
+    "providers": {
+      "local-qwen": {
+        "baseUrl": "http://127.0.0.1:8080/v1",
+        "apiKey": "sk-local-workbench",
+        "auth": "api-key",
+        "api": "openai-completions",
+        "injectNumCtxForOpenAICompat": false,
+        "models": [
+          {
+            "id": "qwen3.6-35b-a3b",
+            "name": "Qwen3.6 35B A3B (local)",
+            "api": "openai-completions",
+            "reasoning": true,
+            "input": ["text"],
+            "contextWindow": 65536,
+            "maxTokens": 4096,
+            "compat": {
+              "supportsTools": true,
+              "toolSchemaProfile": "openai",
+              "toolCallArgumentsEncoding": "json",
+              "supportsStrictMode": false,
+              "requiresToolResultName": false
+            }
+          }
+        ]
+      }
+    }
+  },
+  "plugins": {
+    "entries": {
+      "device-pair": {
+        "enabled": true,
+        "config": { "publicUrl": "ws://192.168.1.22:18789" }
+      },
+      "memory-core": { "config": {} }
+    }
+  }
+}

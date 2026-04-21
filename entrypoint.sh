@@ -43,12 +43,35 @@ if [[ ! -f /home/workbench/.claw/config.toml ]]; then
         /home/workbench/.claw/config.toml
 fi
 
-if [[ ! -f /home/workbench/.openclaw/config.json ]]; then
-    log "Seeding openclaw config"
-    install -d -o workbench -g workbench /home/workbench/.openclaw
-    install -m 0644 -o workbench -g workbench \
-        /opt/workbench-defaults/config/openclaw.json \
-        /home/workbench/.openclaw/config.json
+#── Seed OpenClaw gateway config if incomplete ────────────────────────
+# OpenClaw's gateway occasionally rewrites openclaw.json to a minimal
+# default on startup, losing our MCP servers / agents list / model
+# provider config. Re-seed from openclaw-seed.json every boot; the seed
+# inlines PERSONA.md as each agent's systemPromptOverride so the
+# persona travels with the config.
+#
+# Idempotent: if our MCP servers are already registered we skip.
+OC_CFG=/home/workbench/.openclaw/.openclaw/openclaw.json
+SEED=/opt/workbench-defaults/config/openclaw-seed.json
+PERSONA=/opt/workbench-defaults/PERSONA.md
+if [[ -f "${SEED}" ]] && {
+    [[ ! -f "${OC_CFG}" ]] || \
+    ! /opt/venv/bin/python -c "import json,sys; d=json.load(open('${OC_CFG}')); sys.exit(0 if d.get('mcp',{}).get('servers',{}).get('memory') else 1)" 2>/dev/null
+}; then
+    log "Seeding openclaw gateway config (MCP servers + agents + persona)"
+    install -d -o workbench -g workbench "$(dirname "${OC_CFG}")"
+    /opt/venv/bin/python - <<PY
+import json
+from pathlib import Path
+seed = json.loads(Path("${SEED}").read_text())
+persona = Path("${PERSONA}").read_text() if Path("${PERSONA}").exists() else ""
+for a in seed.get("agents", {}).get("list", []):
+    a.pop("systemPromptFile", None)
+    a["systemPromptOverride"] = persona
+Path("${OC_CFG}").write_text(json.dumps(seed, indent=2))
+PY
+    chown workbench:workbench "${OC_CFG}"
+    chmod 600 "${OC_CFG}"
 fi
 
 chown -R workbench:workbench /home/workbench /workspace
@@ -62,5 +85,5 @@ else
     log "WARN: nvidia-smi not present in container"
 fi
 
-log "Starting supervisord → llama:8080 openclaw:18789 ttyd:7681"
+log "Starting supervisord → llama:8082 thinking-proxy:8080 openclaw:18789 ttyd:7681"
 exec "$@"
