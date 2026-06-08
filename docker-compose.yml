@@ -1,4 +1,23 @@
 services:
+  falkordb:
+    image: falkordb/falkordb:latest
+    container_name: workbench-falkordb
+    hostname: falkordb
+    restart: unless-stopped
+    # AOF fsync-everysec gives at-most-1s write loss on crash — acceptable for
+    # memory graph workloads (vs Neo4j's transaction log). Persist to ./falkordb-data.
+    # NOTE: FalkorDB's run.sh entrypoint reads REDIS_ARGS env, NOT compose `command:`.
+    environment:
+      REDIS_ARGS: "--appendonly yes --appendfsync everysec"
+    volumes:
+      - ./falkordb-data:/var/lib/falkordb/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
   workbench:
     build:
       context: .
@@ -10,6 +29,9 @@ services:
     container_name: workbench
     hostname: workbench
     restart: unless-stopped
+    depends_on:
+      falkordb:
+        condition: service_healthy
 
     # GPU + nvidia runtime
     runtime: nvidia
@@ -23,9 +45,13 @@ services:
     environment:
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
-      # Secrets sourced from .env file (gitignored). See .env.example for template.
-      NEO4J_PASSWORD: "${NEO4J_PASSWORD:?set in .env}"
       OPENCLAW_GATEWAY_TOKEN: "${OPENCLAW_GATEWAY_TOKEN:-workbench-lan}"
+      # Memory graph backend (FalkorDB sibling container on the compose network)
+      FALKORDB_HOST: falkordb
+      FALKORDB_PORT: "6379"
+      FALKORDB_GRAPH: workbench_memory
+      # DuckDB ledger (embedded, file lives on a bind-mount)
+      DUCKDB_PATH: /var/lib/workbench/duckdb/ledger.db
 
     # LAN-exposed ports (bridged, not host-net).
     # Host-side ports picked to avoid clashes with existing containers on this
@@ -40,17 +66,15 @@ services:
       - "8767:8767"    # ssh-mcp               (direct)
       - "18799:18789"  # openclaw gateway      (host 18799 → container 18789)
 
-    # Reach Neo4j (on host network) from inside the workbench bridge network
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-
-    # Bind-mounts for model cache + your code + openclaw pairings/sessions + ssh-mcp secrets
+    # Bind-mounts for model cache + your code + openclaw pairings/sessions +
+    # ssh-mcp secrets + DuckDB ledger file.
     volumes:
       - ./models:/models
       - ./workspace:/workspace
       - ./logs:/var/log/workbench
       - ./openclaw-state:/home/workbench/.openclaw
       - ./secrets:/secrets:ro          # ssh-mcp reads dedicated ed25519 key here (read-only)
+      - ./duckdb:/var/lib/workbench/duckdb
 
     # Let the model mmap large files + use RAM as spillover if CPU layers grow
     ulimits:
@@ -68,3 +92,52 @@ services:
       timeout: 5s
       retries: 20
       start_period: 120s
+
+  # Stock OpenClaw — vanilla install, no MCPs, no persona override, no skills.
+  # Shares the workbench's Qwen instance via the compose network at workbench:8082.
+  # Keeps the customised rig untouched while exposing a clean Qwen3.6 + OpenClaw
+  # surface for the Telegram bridge (and direct LAN HTTP at host :18802).
+  stock-openclaw:
+    build:
+      context: ./stock
+      dockerfile: Dockerfile
+    image: workbench-stock:latest
+    container_name: workbench-stock
+    hostname: stock-openclaw
+    restart: unless-stopped
+    depends_on:
+      workbench:
+        condition: service_healthy
+    ports:
+      - "18802:18789"   # stock openclaw gateway HTTP/WS (host 18802 → container 18789)
+    volumes:
+      - ./stock-state:/home/openclaw/.openclaw
+    healthcheck:
+      # node is in the image; sh in slim doesn't support /dev/tcp.
+      test: ["CMD", "node", "-e", "require('net').connect(18789,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # Telegram bridge — long-polls Telegram, forwards to stock-openclaw, streams
+  # token deltas back via edit-message. No port exposure (outbound only).
+  telegram-bridge:
+    build:
+      context: ./telegram-bridge
+      dockerfile: Dockerfile
+    image: workbench-telegram-bridge:latest
+    container_name: workbench-telegram-bridge
+    hostname: telegram-bridge
+    restart: unless-stopped
+    depends_on:
+      stock-openclaw:
+        condition: service_started
+    environment:
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TELEGRAM_ALLOWED_USERS: "${TELEGRAM_ALLOWED_USERS:-}"
+      OPENCLAW_BASE_URL: "http://stock-openclaw:18789/v1"
+      OPENCLAW_TOKEN: "stock-workbench-lan"
+      OPENCLAW_MODEL: "openclaw/stock"
+    volumes:
+      - ./telegram-bridge-state:/var/lib/bridge

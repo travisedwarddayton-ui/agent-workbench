@@ -72,7 +72,8 @@ RUN python3 -m venv /opt/venv \
         "fastmcp>=2.0" \
         "mcp" \
         "paramiko" \
-        "neo4j>=5.20" \
+        "falkordb>=1.0" \
+        "duckdb>=1.1" \
     && /opt/venv/bin/python -m ipykernel install --sys-prefix --name workbench --display-name "Workbench (Qwen3.6)"
 
 # OpenClaw (global npm install)
@@ -130,24 +131,24 @@ EXPOSE 7681 8080 8081 8765 8766 18789
 
 ENV HF_HUB_ENABLE_HF_TRANSFER=1 \
     HF_HOME=/models/.hf-cache \
-    MODEL_REPO=unsloth/Qwen3.6-35B-A3B-GGUF \
-    MODEL_FILE=Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
+    MODEL_REPO=unsloth/Qwen3.6-27B-GGUF \
+    MODEL_FILE=Qwen3.6-27B-Q4_K_M.gguf \
     EMBED_REPO=gaianet/jina-embeddings-v2-base-code-GGUF \
     EMBED_FILE=jina-embeddings-v2-base-code-Q8_0.gguf \
     EMBED_DIM=768 \
     LLAMA_HOST=0.0.0.0 \
     LLAMA_PORT=8080 \
-    LLAMA_CTX=32768 \
+    LLAMA_CTX=131072 \
     LLAMA_NGL=99 \
     LLAMA_EMBED_PORT=8081 \
     OPENAI_BASE_URL=http://127.0.0.1:8080/v1 \
     OPENAI_API_KEY=sk-local-workbench \
     ANTHROPIC_BASE_URL=http://127.0.0.1:8080 \
     ANTHROPIC_API_KEY=sk-ant-local-workbench \
-    NEO4J_URI=bolt://host.docker.internal:7687 \
-    NEO4J_USER=neo4j \
-    NEO4J_PASSWORD= \
-    NEO4J_DB=neo4j \
+    FALKORDB_HOST=falkordb \
+    FALKORDB_PORT=6379 \
+    FALKORDB_GRAPH=workbench_memory \
+    DUCKDB_PATH=/var/lib/workbench/duckdb/ledger.db \
     EMBED_BASE_URL=http://127.0.0.1:8081/v1 \
     EMBED_MODEL=jina-code-v2 \
     MEM_MCP_PORT=8765 \

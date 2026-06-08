@@ -1,5 +1,5 @@
 """Watches OpenClaw session JSONL files and auto-indexes every user/assistant
-message into Neo4j via the mem-mcp `remember` tool.
+message into FalkorDB (graph) + DuckDB (ledger) via the mem-mcp `remember` tool.
 
 Implements Option A of the capture design: explicit `remember()` calls stay
 for curated decisions; this sidecar captures the full turn-by-turn chatter
@@ -37,7 +37,7 @@ DIGEST_TARGETS = [
 # Refresh the digest file on these signals (event-driven, not timer-driven):
 #   - whenever at least one new :Chat was indexed in this poll
 #   - first boot (so the file is present even before any chat activity)
-# Neo4j remains the source of truth; the file is a rendered view kept fresh by events.
+# FalkorDB remains the source of truth; the file is a rendered view kept fresh by events.
 # A conservative upper bound (FALLBACK_EVERY polls) still regenerates if the graph
 # changed via another client (e.g. direct Cypher writes bypassing the tailer).
 FALLBACK_EVERY = int(os.getenv("TAILER_DIGEST_FALLBACK_EVERY", "60"))  # 60*2s = 2 min

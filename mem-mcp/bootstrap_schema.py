@@ -1,4 +1,4 @@
-"""Idempotent Neo4j schema setup for the workbench memory graph.
+"""Idempotent FalkorDB schema setup for the workbench memory graph.
 
 Defines:
   - :Workspace root node (required for every other node)
@@ -7,7 +7,7 @@ Defines:
   - Range indexes on created_at + workspace (fast time/space filters)
   - Vector indexes (768-dim cosine) on every embedded label
 
-Safe to re-run. Corresponds line-for-line to /workspace/SCHEMA.cypher.
+Safe to re-run. Mirrored by /workspace/SCHEMA.cypher for agents.
 """
 from __future__ import annotations
 
@@ -15,145 +15,118 @@ import os
 import sys
 import time
 
-from neo4j import GraphDatabase
+from falkordb import FalkorDB
 
 
-NEO4J_URI = os.getenv("NEO4J_URI", "bolt://172.22.0.1:7687")
-NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
-NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "cae2026graph")
-NEO4J_DB = os.getenv("NEO4J_DB", "neo4j")
+FALKORDB_HOST = os.getenv("FALKORDB_HOST", "falkordb")
+FALKORDB_PORT = int(os.getenv("FALKORDB_PORT", "6379"))
+FALKORDB_GRAPH = os.getenv("FALKORDB_GRAPH", "workbench_memory")
 EMBED_DIM = int(os.getenv("EMBED_DIM", "768"))  # jina-embeddings-v2-base-code
 
 
-# Node labels that have a unique id
-ID_CONSTRAINTS = [
-    ("workspace_id",   "Workspace"),
-    ("chat_id",        "Chat"),
-    ("decision_id",    "Decision"),
-    ("task_id",        "Task"),
-    ("pattern_id",     "Pattern"),
-    ("antipattern_id", "Antipattern"),
-    ("file_id",        "File"),
-    ("evidence_id",    "Evidence"),
+# Labels that have a unique id
+UNIQUE_ID_LABELS = [
+    "Workspace", "Chat", "Decision", "Task",
+    "Pattern", "Antipattern", "File", "Evidence",
 ]
 
 # :Entity uses name as its natural key
-ENTITY_CONSTRAINT = ("entity_name", "Entity", "name")
+ENTITY_UNIQUE_PROP = ("Entity", "name")
 
 # Labels that carry created_at (epoch ms) — required on every non-Entity node
-TIME_INDEXES = [
-    ("workspace_created",   "Workspace"),
-    ("chat_created",        "Chat"),
-    ("decision_created",    "Decision"),
-    ("task_created",        "Task"),
-    ("pattern_created",     "Pattern"),
-    ("antipattern_created", "Antipattern"),
-    ("file_created",        "File"),
-    ("evidence_created",    "Evidence"),
+TIME_LABELS = [
+    "Workspace", "Chat", "Decision", "Task",
+    "Pattern", "Antipattern", "File", "Evidence",
 ]
 
-# Labels that carry a workspace property (not :Workspace itself — it IS the workspace)
-WORKSPACE_INDEXES = [
-    ("chat_workspace",     "Chat"),
-    ("decision_workspace", "Decision"),
-    ("task_workspace",     "Task"),
-    ("pattern_workspace",  "Pattern"),
-    ("file_workspace",     "File"),
-]
+# Labels that carry a workspace property (:Workspace is the workspace itself)
+WORKSPACE_INDEXED_LABELS = ["Chat", "Decision", "Task", "Pattern", "File"]
 
 # Labels that carry an embedding (:File has no embedding — path/sha is the key)
-VECTOR_INDEXES = [
-    ("workspace_embedding",   "Workspace"),
-    ("chat_embedding",        "Chat"),
-    ("decision_embedding",    "Decision"),
-    ("task_embedding",        "Task"),
-    ("pattern_embedding",     "Pattern"),
-    ("antipattern_embedding", "Antipattern"),
-    ("evidence_embedding",    "Evidence"),
+VECTOR_LABELS = [
+    "Workspace", "Chat", "Decision", "Task",
+    "Pattern", "Antipattern", "Evidence",
 ]
+
+
+def _try(graph, name, fn):
+    """Run a schema op, tolerating 'already exists' and 'unsupported' errors."""
+    try:
+        fn()
+        print(f"[schema] {name} ✓")
+        return True
+    except Exception as e:
+        msg = str(e).lower()
+        if "already" in msg or "exists" in msg:
+            print(f"[schema] {name} (already exists)")
+            return True
+        # Uniqueness constraints may be unsupported on some FalkorDB builds; warn, don't fail.
+        print(f"[schema] {name} SKIPPED: {e}", file=sys.stderr)
+        return False
 
 
 def main() -> int:
-    driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
+    db = FalkorDB(host=FALKORDB_HOST, port=FALKORDB_PORT)
 
-    # Wait for Neo4j to accept connections
+    # Wait for FalkorDB
     for attempt in range(30):
         try:
-            with driver.session(database="system") as s:
-                s.run("SHOW DATABASES").consume()
+            db.connection.ping()
             break
         except Exception as e:
             if attempt == 29:
-                print(f"neo4j unreachable after 30 tries: {e}", file=sys.stderr)
+                print(f"falkordb unreachable after 30 tries: {e}", file=sys.stderr)
                 return 1
             time.sleep(1)
 
-    # Optional: CREATE DATABASE (Enterprise only; Community ignores this)
-    if NEO4J_DB != "neo4j":
-        try:
-            with driver.session(database="system") as s:
-                s.run(f"CREATE DATABASE {NEO4J_DB} IF NOT EXISTS WAIT").consume()
-            print(f"[schema] database {NEO4J_DB} ready")
-        except Exception as e:
-            if "UnsupportedAdministrationCommand" in str(e):
-                print(
-                    f"[schema] Community edition: cannot CREATE DATABASE {NEO4J_DB}, "
-                    f"using default `neo4j`",
-                    file=sys.stderr,
-                )
-                return 2
-            raise
-    else:
-        print("[schema] using default database `neo4j` (Community-compatible)")
+    graph = db.select_graph(FALKORDB_GRAPH)
 
-    total = 0
-    with driver.session(database=NEO4J_DB) as s:
-        # Uniqueness on id
-        for name, label in ID_CONSTRAINTS:
-            s.run(
-                f"CREATE CONSTRAINT {name} IF NOT EXISTS "
-                f"FOR (n:{label}) REQUIRE n.id IS UNIQUE"
-            ).consume()
-            total += 1
+    # Ensure the graph key exists by issuing a trivial query
+    graph.query("RETURN 1")
 
-        # Entity uses name
-        name, label, prop = ENTITY_CONSTRAINT
-        s.run(
-            f"CREATE CONSTRAINT {name} IF NOT EXISTS "
-            f"FOR (n:{label}) REQUIRE n.{prop} IS UNIQUE"
-        ).consume()
-        total += 1
+    # Uniqueness constraints on id
+    for label in UNIQUE_ID_LABELS:
+        _try(
+            graph, f"unique {label}.id",
+            lambda lbl=label: graph.create_node_unique_constraint("id", lbl),
+        )
 
-        # Time indexes (every node must have created_at, so indexing it pays off)
-        for name, label in TIME_INDEXES:
-            s.run(
-                f"CREATE INDEX {name} IF NOT EXISTS FOR (n:{label}) ON (n.created_at)"
-            ).consume()
-            total += 1
+    # :Entity uses name
+    lbl, prop = ENTITY_UNIQUE_PROP
+    _try(
+        graph, f"unique {lbl}.{prop}",
+        lambda: graph.create_node_unique_constraint(prop, lbl),
+    )
 
-        # Workspace property index (used to filter recall per project)
-        for name, label in WORKSPACE_INDEXES:
-            s.run(
-                f"CREATE INDEX {name} IF NOT EXISTS FOR (n:{label}) ON (n.workspace)"
-            ).consume()
-            total += 1
+    # Range indexes on created_at
+    for label in TIME_LABELS:
+        _try(
+            graph, f"range {label}.created_at",
+            lambda lbl=label: graph.query(
+                f"CREATE INDEX FOR (n:{lbl}) ON (n.created_at)"
+            ),
+        )
 
-        # Vector indexes — 768-dim cosine for Jina Code v2
-        for name, label in VECTOR_INDEXES:
-            s.run(
-                f"""
-                CREATE VECTOR INDEX {name} IF NOT EXISTS
-                FOR (n:{label}) ON (n.embedding)
-                OPTIONS {{indexConfig: {{
-                  `vector.dimensions`: {EMBED_DIM},
-                  `vector.similarity_function`: 'cosine'
-                }}}}
-                """
-            ).consume()
-            total += 1
+    # Range indexes on workspace
+    for label in WORKSPACE_INDEXED_LABELS:
+        _try(
+            graph, f"range {label}.workspace",
+            lambda lbl=label: graph.query(
+                f"CREATE INDEX FOR (n:{lbl}) ON (n.workspace)"
+            ),
+        )
 
-    print(f"[schema] {total} constraints + indexes ensured (idempotent)")
-    driver.close()
+    # Vector indexes — 768-dim cosine for Jina Code v2
+    for label in VECTOR_LABELS:
+        _try(
+            graph, f"vector {label}.embedding",
+            lambda lbl=label: graph.query(
+                f"CREATE VECTOR INDEX FOR (n:{lbl}) ON (n.embedding) "
+                f"OPTIONS {{dimension: {EMBED_DIM}, similarityFunction: 'cosine'}}"
+            ),
+        )
+
+    print(f"[schema] graph={FALKORDB_GRAPH} ready at {FALKORDB_HOST}:{FALKORDB_PORT}")
     return 0
 
 

@@ -26,13 +26,17 @@ else
     log "Embedding model present: ${EMBED_PATH}"
 fi
 
-#── Neo4j schema bootstrap (idempotent) ──────────────────────────────
-log "Bootstrapping Neo4j schema in DB=${NEO4J_DB} at ${NEO4J_URI}"
+#── FalkorDB schema bootstrap (idempotent) ───────────────────────────
+log "Bootstrapping FalkorDB schema in graph=${FALKORDB_GRAPH} at ${FALKORDB_HOST}:${FALKORDB_PORT}"
 if /opt/venv/bin/python /opt/mem-mcp/bootstrap_schema.py; then
-    log "Neo4j schema ready"
+    log "FalkorDB schema ready"
 else
-    log "WARN: Neo4j schema bootstrap failed — mem-mcp will retry on first call"
+    log "WARN: FalkorDB schema bootstrap failed — mem-mcp will retry on first call"
 fi
+
+#── DuckDB ledger directory (mem-mcp lazy-inits the file itself) ──────
+install -d -o workbench -g workbench "$(dirname "${DUCKDB_PATH}")"
+log "DuckDB ledger path: ${DUCKDB_PATH}"
 
 #── 2. Seed per-user configs on first boot ───────────────────────────
 if [[ ! -f /home/workbench/.claw/config.toml ]]; then
